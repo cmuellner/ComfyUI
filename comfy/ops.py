@@ -119,6 +119,15 @@ try:
 except:
     pass
 
+# ROCm < 7.11 on gfx12 (seen with PyTorch 2.14.1+rocm7.2 on gfx1200): hipBLASLt launches one workgroup per output
+# tile row in grid Y, which gfx12 limits to 65536, so rows beyond 65536 * tile height (>= 8) are silently never
+# computed. Fixed in hipBLASLt by rocm-libraries 507afd7d815 (#2681), which no ROCm 7.2.x release contains.
+# hipBLASLt: https://github.com/ROCm/rocm-libraries/issues/17125, HIP: https://github.com/ROCm/rocm-systems/issues/17318
+AMD_GFX12_GEMM_ROWS_BUG_WORKAROUND = False
+if comfy.model_management.is_amd() and comfy.model_management.rocm_version < (7, 11):
+    AMD_GFX12_GEMM_ROWS_BUG_WORKAROUND = torch.cuda.get_device_properties(comfy.model_management.get_torch_device()).gcnArchName.startswith("gfx12")
+AMD_GFX12_GEMM_MAX_ROWS = 2 ** 19
+
 cast_to = comfy.model_management.cast_to #TODO: remove once no more references
 
 def cast_to_input(weight, input, non_blocking=False, copy=True):
@@ -647,16 +656,27 @@ class disable_weight_init:
         def reset_parameters(self):
             return None
 
+        def _linear(self, input, weight, bias):
+            if AMD_GFX12_GEMM_ROWS_BUG_WORKAROUND and input.numel() > AMD_GFX12_GEMM_MAX_ROWS * input.shape[-1]:
+                x = input.reshape(-1, input.shape[-1])
+                first = torch.nn.functional.linear(x[:AMD_GFX12_GEMM_MAX_ROWS], weight, bias)
+                out = first.new_empty((x.shape[0], first.shape[1]))
+                out[:AMD_GFX12_GEMM_MAX_ROWS] = first
+                for i in range(AMD_GFX12_GEMM_MAX_ROWS, x.shape[0], AMD_GFX12_GEMM_MAX_ROWS):
+                    out[i:i + AMD_GFX12_GEMM_MAX_ROWS] = torch.nn.functional.linear(x[i:i + AMD_GFX12_GEMM_MAX_ROWS], weight, bias)
+                return out.view(*input.shape[:-1], out.shape[1])
+            return torch.nn.functional.linear(input, weight, bias)
+
         def forward_comfy_cast_weights(self, input):
             with CastBiasWeightContext(self, input, offloadable=True) as (weight, bias):
-                return torch.nn.functional.linear(input, weight, bias)
+                return self._linear(input, weight, bias)
 
         def forward(self, *args, **kwargs):
             run_every_op()
             if self.comfy_cast_weights or len(self.weight_function) > 0 or len(self.bias_function) > 0:
                 return self.forward_comfy_cast_weights(*args, **kwargs)
             else:
-                return super().forward(*args, **kwargs)
+                return self._linear(*args, **kwargs, weight=self.weight, bias=self.bias)
 
     class Conv1d(torch.nn.Conv1d, CastWeightBiasOp):
         def reset_parameters(self):
